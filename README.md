@@ -39,7 +39,39 @@ An order can have several line items, so a repeated order ID alone may be fine. 
 - Text dates default to `YYYY-MM-DD`. For day-first dates, use `--date-format "%d-%m-%Y"`. Native Excel date cells are recognized separately.
 - CSV files must use UTF-8 and comma separators. For XLSX files the first worksheet is used unless you supply a name. Leading zeros added only by Excel formatting may be lost.
 
-The JSON report contains counts and column names. It omits individual cell values. If the output file exists, choose a new name.
+The JSON report includes counts, column names, check settings and any requested month labels. It leaves out individual records. If the output file exists, choose a new name.
+
+## Check an export before you refresh a dashboard
+
+Open **Advanced checks** in the sidebar, or try this on the sample file.
+
+```sh
+python checker.py sample.csv --numeric amount --monthly order_date
+```
+
+You should get one row in February and three in March. The blank date and February 30 stay out of the monthly counts. If an entire month is missing between the first and last valid dates, it shows up with zero rows. In the app, pick your date columns before switching on the monthly check.
+
+For amounts, the checker counts nonblank entries it can’t read as finite numbers. It also flags values more than 1.5 interquartile ranges below the first quartile or above the third. A large order may be genuine, so check it before making a correction. Use `--iqr 3` for a wider range. With fewer than four valid numbers the outlier count is left unset.
+
+### Check a calculated percentage
+
+Suppose a file lists returned orders, total orders and the return rate.
+
+```sh
+python checker.py orders.csv --percentage returned orders return_rate
+```
+
+For 3 returns out of 12 orders, the expected rate is 25. Both `25` and `25%` work. If the sheet stores that value as `0.25`, use `--fraction`. The default tolerance is 0.01 percentage points. For rates rounded to a whole percent, try `--tolerance 0.5`. The report lists missing inputs, zero denominators and invalid numbers separately from mismatches.
+
+### Compare two versions of a file
+
+```sh
+python checker.py latest.csv --compare earlier.xlsx --compare-sheet Orders --key order_id --key line_id
+```
+
+Put the latest file first. Each key must identify one row in each file where it appears. If the comparison stops, check for blank or repeated keys. The sample file deliberately has both.
+
+The report counts added and removed rows, then checks shared columns for changes on matching rows. It lists new and removed columns separately. Row order doesn’t matter. Values are compared as trimmed text, so `01` and `1` differ. Column names are case-sensitive after trimming.
 
 ## Run the tests
 

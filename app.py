@@ -52,6 +52,10 @@ def source():
     if file is None:
         st.info("Choose a CSV or XLSX file to see the results here.")
         st.stop()
+    return uploaded_table(file)
+
+
+def uploaded_table(file, previous=False):
     if file.size > 20 * 1024**2:
         raise ValueError("Choose a file up to 20 MB.")
     content = file.getvalue()
@@ -62,8 +66,80 @@ def source():
         sheets = worksheet_names(content)
         if not sheets:
             raise ValueError("No worksheets found.")
-        sheet = st.selectbox("Worksheet", sheets, key="sheet-" + token)
+        label = "Previous worksheet" if previous else "Worksheet"
+        sheet = st.selectbox(label, sheets, key=label + token)
     return read_upload(content, suffix, sheet), f"{token}-{sheet}"
+
+
+def advanced_options(names, keys, dates, token):
+    options = {}
+    with st.expander("Advanced checks"):
+        numeric = st.multiselect("Numeric columns", names, key="numeric-" + token)
+        if numeric:
+            options["numeric"] = numeric
+            options["iqr"] = st.number_input("Outlier multiplier (IQR)", 0.1, value=1.5, step=0.1)
+        if st.toggle("Check for missing months", disabled=not dates,
+                     help="Select date columns above first.") and dates:
+            options["monthly"] = dates
+        if st.toggle("Verify a percentage", disabled=len(names) < 3, key="pct-" + token):
+            part = st.selectbox("Numerator", names, key="part-" + token)
+            total = st.selectbox("Denominator", [n for n in names if n != part])
+            rate = st.selectbox("Reported percentage", [n for n in names if n not in (part, total)])
+            options["percentage"] = (part, total, rate)
+            options["fraction"] = st.toggle("Stored as a fraction (0.25 means 25%)")
+            options["tolerance"] = st.number_input(
+                "Tolerance in percentage points", 0.0, value=0.01, step=0.01,
+            )
+        if st.toggle("Compare with a previous file", key="compare-" + token):
+            if not keys:
+                st.info("Choose key columns above to match the two files.")
+            else:
+                file = st.file_uploader("Previous CSV or Excel workbook", type=["csv", "xlsx"])
+                if file is not None:
+                    options["previous"], _ = uploaded_table(file, previous=True)
+    return options
+
+
+def show_advanced(report):
+    if "numeric" in report:
+        st.caption("Outliers are flagged for review. A dash means fewer than four valid numbers.")
+    for name, months in report.get("monthly", {}).items():
+        st.subheader("Monthly counts")
+        st.text(name)
+        if not months["rows_by_month"]:
+            st.info("No valid dates to group.")
+            continue
+        gaps = months["missing_months"]
+        if gaps:
+            st.warning(f"{len(gaps)} missing month(s). Look for rows with a zero count.")
+        else:
+            st.caption("No gaps between the first and last valid months.")
+        st.dataframe(pd.DataFrame(list(months["rows_by_month"].items()), columns=["Month", "Rows"]),
+                     hide_index=True, width="stretch")
+    if "percentage" in report:
+        rate = report["percentage"]
+        st.subheader("Percentage check")
+        st.text(f"{rate['mismatched']:,} mismatches in {rate['checked']:,} checked rows")
+        st.caption(
+            f"Skipped rows · Missing values {rate['missing']:,} · "
+            f"Zero denominators {rate['zero_denominator']:,} · Invalid numbers {rate['invalid']:,}"
+        )
+    if "comparison" in report:
+        diff = report["comparison"]
+        st.subheader("Changes since the previous file")
+        st.text(
+            f"Added {diff['added_rows']:,} · Removed {diff['removed_rows']:,} · "
+            f"Changed {diff['changed_rows']:,} of {diff['matched_rows']:,} matched rows"
+        )
+        for label, field in [("Added columns", "added_columns"), ("Removed columns", "removed_columns")]:
+            if diff[field]:
+                st.text(label + ": " + ", ".join(diff[field]))
+        if diff["changes_by_column"]:
+            st.dataframe(pd.DataFrame(list(diff["changes_by_column"].items()),
+                                      columns=["Column", "Changed rows"]),
+                         hide_index=True, width="stretch")
+        else:
+            st.caption("Only keys are shared. No other values could be compared.")
 
 
 def show_results(report):
@@ -91,10 +167,17 @@ def show_results(report):
             "Blank share": f"{share:.1%}" if share is not None else "—",
             "Invalid dates": report["invalid_dates"].get(name),
         })
+        if "numeric" in report:
+            check = report["numeric"].get(name, {})
+            fields[-1]["Invalid numbers"] = check.get("invalid")
+            fields[-1]["Outliers"] = check.get("outliers")
     stats = pd.DataFrame(fields)
+    if "numeric" in report:
+        stats = stats.astype({"Invalid numbers": "Int64", "Outliers": "Int64"})
     stats["Invalid dates"] = stats["Invalid dates"].astype("Int64")
     st.dataframe(stats, hide_index=True, width="stretch")
     st.caption("Only selected date columns are checked. Blank dates count as blanks.")
+    show_advanced(report)
     st.download_button(
         "Download JSON report", json.dumps(report, indent=2, ensure_ascii=False),
         file_name="checks.json", mime="application/json", type="primary",
@@ -123,9 +206,10 @@ def main():
                 "Date columns", names, default=["order_date"] if sample else [], key="dates-" + token,
             )
             fmt = st.selectbox("Text date format", list(FORMATS), disabled=not dates, key="fmt-" + token)
+            options = advanced_options(names, keys, dates, token)
             st.divider()
-            st.caption("The report includes column names and counts. It leaves out individual cell values.")
-        report = inspect_table(table, keys, dates, FORMATS[fmt])
+            st.caption("The report includes column names, counts, check settings and optional month labels. It leaves out individual cell values.")
+        report = inspect_table(table, keys, dates, FORMATS[fmt], **options)
     except UnicodeDecodeError:
         st.error("Save the CSV as UTF-8 and try again.")
         return

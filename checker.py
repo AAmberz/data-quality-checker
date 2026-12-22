@@ -9,6 +9,8 @@ from zipfile import BadZipFile
 
 import pandas as pd
 
+from advanced import compare_tables, month_counts, numeric_check, percentage_check
+
 
 def load_table(path, sheet=None):
     """Read headers as data so duplicate column names stay visible."""
@@ -40,23 +42,33 @@ def load_table(path, sheet=None):
     raise ValueError("Choose a .csv or .xlsx file")
 
 
-def inspect_table(table, keys=(), dates=(), date_format="%Y-%m-%d"):
-    """Count complete keys separately from blanks and exact duplicates."""
+def normalize(table):
     names = [str(name).strip() for name in table.columns]
     if not names or not all(names):
         raise ValueError("A header is blank or missing")
     if len({n.casefold() for n in names}) != len(names):
         raise ValueError("Duplicate headers after trimming and ignoring case")
-    if len(set(keys)) != len(keys):
-        raise ValueError("Each key column must be named only once")
     data = table.copy()
     data.columns = names
-    for name in [*keys, *dates]:
-        if name not in data:
-            raise ValueError(f"Unknown column: {name}")
     for name in names:
         data[name] = data[name].astype("string").fillna("").str.strip()
 
+    return data
+
+
+def inspect_table(
+    table, keys=(), dates=(), date_format="%Y-%m-%d", *,
+    numeric=(), iqr=1.5, percentage=(), fraction=False, tolerance=0.01,
+    monthly=(), previous=None,
+):
+    """Run the basic checks plus any requested column and comparison checks."""
+    data = normalize(table)
+    names = list(data.columns)
+    if len(set(keys)) != len(keys):
+        raise ValueError("Each key column must be named only once")
+    for name in [*keys, *dates, *numeric, *percentage, *monthly]:
+        if name not in data:
+            raise ValueError(f"Unknown column: {name}")
     blank = data.eq("")
     result = {
         "rows": len(data),
@@ -71,7 +83,16 @@ def inspect_table(table, keys=(), dates=(), date_format="%Y-%m-%d"):
         incomplete = blank[list(keys)].any(axis=1)
         result["incomplete_keys"] = int(incomplete.sum())
         result["duplicate_keys"] = int(ids[~incomplete].duplicated().sum())
-    for name in dates:
+    if numeric:
+        result["iqr_multiplier"] = iqr
+        result["numeric"] = {n: numeric_check(data[n], iqr) for n in numeric}
+    if percentage:
+        result["percentage"] = percentage_check(data, percentage, fraction, tolerance)
+    if previous is not None:
+        result["comparison"] = compare_tables(data, normalize(previous), keys)
+    if monthly:
+        result["monthly"] = {}
+    for name in dict.fromkeys([*dates, *monthly]):
         # Native Excel dates have already been parsed by the workbook reader.
         # Apply the requested string format only to the remaining text.
         source = table.iloc[:, names.index(name)]
@@ -79,6 +100,8 @@ def inspect_table(table, keys=(), dates=(), date_format="%Y-%m-%d"):
         values = data.loc[~blank[name] & ~native, name]
         parsed = pd.to_datetime(values, format=date_format, errors="coerce")
         result["invalid_dates"][name] = int(parsed.isna().sum())
+        if name in monthly:
+            result["monthly"][name] = month_counts(parsed, source[native & ~blank[name]])
     return result
 
 
@@ -90,10 +113,27 @@ def main():
     parser.add_argument("--date", action="append", default=[], help="Date column to check")
     parser.add_argument("--date-format", default="%Y-%m-%d", help="Python date format")
     parser.add_argument("--output", type=Path, help="Save a new JSON file without overwriting")
+    parser.add_argument("--numeric", action="append", default=[], help="Check numbers and outliers")
+    parser.add_argument("--iqr", type=float, default=1.5, help="Outlier fence multiplier (default 1.5)")
+    parser.add_argument("--monthly", action="append", default=[], help="Count rows and missing months")
+    parser.add_argument("--percentage", nargs=3, default=[], metavar=("PART", "TOTAL", "RATE"))
+    parser.add_argument("--fraction", action="store_true", help="Reported rate uses 0.25 for 25%%")
+    parser.add_argument("--tolerance", type=float, default=0.01, help="Allowed error in percentage points")
+    parser.add_argument("--compare", type=Path, help="Previous CSV or XLSX to compare by key")
+    parser.add_argument("--compare-sheet", help="Worksheet in the previous file")
     args = parser.parse_args()
+    if args.compare_sheet and not args.compare:
+        parser.error("--compare-sheet requires --compare")
+    if args.fraction and not args.percentage:
+        parser.error("--fraction requires --percentage")
     try:
         data = load_table(args.file, args.sheet)
-        report = inspect_table(data, args.key, args.date, args.date_format)
+        previous = load_table(args.compare, args.compare_sheet) if args.compare else None
+        report = inspect_table(
+            data, args.key, args.date, args.date_format, numeric=args.numeric, iqr=args.iqr,
+            monthly=args.monthly, percentage=args.percentage, fraction=args.fraction,
+            tolerance=args.tolerance, previous=previous,
+        )
         message = json.dumps(report, indent=2, ensure_ascii=False)
         if args.output:
             with args.output.open("x", encoding="utf-8") as out:
